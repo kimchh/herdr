@@ -1,4 +1,4 @@
-use std::{collections::BTreeSet, num::NonZeroUsize};
+use std::{collections::BTreeSet, collections::HashMap, num::NonZeroUsize};
 
 use crossterm::event::KeyModifiers;
 use serde::{de, Deserialize, Deserializer, Serialize};
@@ -286,6 +286,17 @@ pub fn validated_sidebar_bounds(min: u16, max: u16) -> Option<(u16, u16)> {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
+pub struct DetectionConfig {
+    /// Map of wrapper process names to detection strategy.
+    /// Value `"inspect"` scans the wrapper's argv for a known agent name.
+    /// Value `"inspect:<agent>"` does the same but falls back to `<agent>` if nothing found.
+    /// Any other value is a fixed agent label (e.g. `"claude"`).
+    #[serde(default)]
+    pub wrappers: HashMap<String, String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 pub struct Config {
     pub onboarding: Option<bool>,
     pub theme: ThemeConfig,
@@ -298,6 +309,7 @@ pub struct Config {
     pub advanced: AdvancedConfig,
     pub experimental: ExperimentalConfig,
     pub remote: RemoteConfig,
+    pub detection: DetectionConfig,
 }
 
 #[derive(Debug)]

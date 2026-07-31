@@ -491,7 +491,12 @@ fn select_pane_foreground_job(
     let descendants = descendant_entries(shell_pid, entries);
     let mut candidates = Vec::new();
     for entry in std::iter::once(shell).chain(descendants) {
-        if crate::detect::identify_agent_in_job(&foreground_job_from_entry(entry)).is_some() {
+        if crate::detect::identify_agent_in_job(
+            &foreground_job_from_entry(entry),
+            &crate::detect::detection_wrappers(),
+        )
+        .is_some()
+        {
             candidates.push(entry);
         }
     }

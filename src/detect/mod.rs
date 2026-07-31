@@ -201,19 +201,27 @@ fn lookup_agent(name: &str) -> Option<Agent> {
     }
 }
 
+/// Load configured wrapper processes from user config.
+pub fn detection_wrappers() -> std::collections::HashMap<String, String> {
+    crate::config::Config::load().config.detection.wrappers
+}
+
 /// Identify which agent is running from the process name.
 /// Returns `None` for plain shells or unrecognized programs.
 pub fn identify_agent(process_name: &str) -> Option<Agent> {
     parse_agent_label(process_name)
 }
 
-pub fn identify_agent_in_job(job: &crate::platform::ForegroundJob) -> Option<(Agent, String)> {
+pub fn identify_agent_in_job(
+    job: &crate::platform::ForegroundJob,
+    wrappers: &std::collections::HashMap<String, String>,
+) -> Option<(Agent, String)> {
     if let Some(process) = job
         .processes
         .iter()
         .find(|process| process.pid == job.process_group_id)
     {
-        let candidate = normalized_process_name(process);
+        let candidate = normalized_process_name(process, wrappers);
         if let Some(agent) = identify_agent(&candidate) {
             return Some((agent, candidate));
         }
@@ -222,7 +230,7 @@ pub fn identify_agent_in_job(job: &crate::platform::ForegroundJob) -> Option<(Ag
     let mut best: Option<(u8, Agent, String)> = None;
 
     for process in &job.processes {
-        let candidate = normalized_process_name(process);
+        let candidate = normalized_process_name(process, wrappers);
         let Some(agent) = identify_agent(&candidate) else {
             continue;
         };
@@ -320,9 +328,22 @@ pub fn foreground_process_group_id(child_pid: u32) -> Option<u32> {
     crate::platform::foreground_process_group_id(child_pid)
 }
 
-fn normalized_process_name(process: &crate::platform::ForegroundProcess) -> String {
+fn normalized_process_name(
+    process: &crate::platform::ForegroundProcess,
+    wrappers: &std::collections::HashMap<String, String>,
+) -> String {
     let effective = process.argv0.as_deref().unwrap_or(&process.name);
     let lower_effective = effective.to_lowercase();
+
+    // Check user-configured wrapper processes first.
+    if !wrappers.is_empty() {
+        let lookup_name = normalized_agent_lookup_name(path_basename(&lower_effective));
+        if let Some(strategy) = wrappers.get(&lookup_name) {
+            if let Some(agent_name) = configured_wrapper_agent(process.argv.as_deref(), strategy) {
+                return agent_name;
+            }
+        }
+    }
 
     if is_generic_runtime_or_shell(&lower_effective) {
         if let Some(wrapped_agent) =
@@ -357,6 +378,46 @@ fn wrapped_agent_name_from_runtime_argv(runtime: &str, argv: Option<&[String]>) 
         "powershell" | "pwsh" => powershell_arg_agent_name(argv),
         "tmux" => None,
         _ => None,
+    }
+}
+
+/// Resolve an agent from a user-configured wrapper process.
+///
+/// The `strategy` value is one of:
+/// - `"inspect"` — scan argv for a known agent name or `--<agent>` flag
+/// - `"inspect:<default>"` — same, but fall back to `<default>` if nothing found
+/// - any other string — fixed agent label (e.g. `"claude"`)
+fn configured_wrapper_agent(argv: Option<&[String]>, strategy: &str) -> Option<String> {
+    if let Some(rest) = strategy.strip_prefix("inspect") {
+        let default_agent = rest.strip_prefix(':').filter(|s| !s.is_empty());
+
+        if let Some(argv) = argv {
+            // Try positional args first (wrapper /path/to/claude ...)
+            if let Some(name) = script_arg_agent_name(argv, &[], &[]) {
+                return Some(name);
+            }
+            // Try --<agent-name> flags (wrapper --opencode ...)
+            for arg in argv.iter().skip(1) {
+                if let Some(flag_name) = arg.strip_prefix("--") {
+                    let normalized = normalized_agent_lookup_name(flag_name);
+                    if lookup_agent(&normalized).is_some() {
+                        return Some(normalized);
+                    }
+                }
+            }
+        }
+
+        // Fall back to configured default
+        default_agent.and_then(|name| {
+            let normalized = normalized_agent_lookup_name(name);
+            lookup_agent(&normalized)?;
+            Some(normalized)
+        })
+    } else {
+        // Fixed mapping
+        let normalized = normalized_agent_lookup_name(strategy);
+        lookup_agent(&normalized)?;
+        Some(normalized)
     }
 }
 
@@ -804,7 +865,7 @@ mod tests {
         };
 
         assert_eq!(
-            identify_agent_in_job(&job),
+            identify_agent_in_job(&job, &std::collections::HashMap::new()),
             Some((Agent::Codex, "codex".to_string()))
         );
     }
@@ -820,7 +881,7 @@ mod tests {
         };
 
         assert_eq!(
-            identify_agent_in_job(&job),
+            identify_agent_in_job(&job, &std::collections::HashMap::new()),
             Some((Agent::Claude, "claude".to_string()))
         );
     }
@@ -836,7 +897,7 @@ mod tests {
         };
 
         assert_eq!(
-            identify_agent_in_job(&job),
+            identify_agent_in_job(&job, &std::collections::HashMap::new()),
             Some((Agent::Codex, "codex".to_string()))
         );
     }
@@ -853,7 +914,7 @@ mod tests {
         };
 
         assert_eq!(
-            identify_agent_in_job(&job),
+            identify_agent_in_job(&job, &std::collections::HashMap::new()),
             Some((Agent::Codex, "codex".to_string()))
         );
     }
@@ -870,7 +931,7 @@ mod tests {
         };
 
         assert_eq!(
-            identify_agent_in_job(&job),
+            identify_agent_in_job(&job, &std::collections::HashMap::new()),
             Some((Agent::Claude, "claude".to_string()))
         );
     }
@@ -887,7 +948,7 @@ mod tests {
         };
 
         assert_eq!(
-            identify_agent_in_job(&job),
+            identify_agent_in_job(&job, &std::collections::HashMap::new()),
             Some((Agent::Pi, "pi".to_string()))
         );
     }
@@ -904,7 +965,7 @@ mod tests {
         };
 
         assert_eq!(
-            identify_agent_in_job(&job),
+            identify_agent_in_job(&job, &std::collections::HashMap::new()),
             Some((Agent::Omp, "omp".to_string()))
         );
     }
@@ -924,7 +985,7 @@ mod tests {
         };
 
         assert_eq!(
-            identify_agent_in_job(&job),
+            identify_agent_in_job(&job, &std::collections::HashMap::new()),
             Some((Agent::Pi, "pi".to_string()))
         );
     }
@@ -943,7 +1004,10 @@ mod tests {
             )],
         };
 
-        assert_eq!(identify_agent_in_job(&job), None);
+        assert_eq!(
+            identify_agent_in_job(&job, &std::collections::HashMap::new()),
+            None
+        );
     }
 
     #[test]
@@ -964,7 +1028,7 @@ mod tests {
         };
 
         assert_eq!(
-            identify_agent_in_job(&job),
+            identify_agent_in_job(&job, &std::collections::HashMap::new()),
             Some((Agent::Codex, "codex".to_string()))
         );
     }
@@ -986,7 +1050,7 @@ mod tests {
         };
 
         assert_eq!(
-            identify_agent_in_job(&job),
+            identify_agent_in_job(&job, &std::collections::HashMap::new()),
             Some((Agent::Claude, "claude".to_string()))
         );
     }
@@ -1010,7 +1074,10 @@ mod tests {
             )],
         };
 
-        assert_eq!(identify_agent_in_job(&job), None);
+        assert_eq!(
+            identify_agent_in_job(&job, &std::collections::HashMap::new()),
+            None
+        );
     }
 
     #[test]
@@ -1025,7 +1092,7 @@ mod tests {
         };
 
         assert_eq!(
-            identify_agent_in_job(&job),
+            identify_agent_in_job(&job, &std::collections::HashMap::new()),
             Some((Agent::OpenCode, "opencode.exe".to_string()))
         );
     }
@@ -1042,7 +1109,7 @@ mod tests {
         };
 
         assert_eq!(
-            identify_agent_in_job(&job),
+            identify_agent_in_job(&job, &std::collections::HashMap::new()),
             Some((Agent::OpenCode, "opencode".to_string()))
         );
     }
@@ -1066,7 +1133,10 @@ mod tests {
             )],
         };
 
-        assert_eq!(identify_agent_in_job(&job), None);
+        assert_eq!(
+            identify_agent_in_job(&job, &std::collections::HashMap::new()),
+            None
+        );
     }
 
     #[test]
@@ -1080,7 +1150,10 @@ mod tests {
             )],
         };
 
-        assert_eq!(identify_agent_in_job(&job), None);
+        assert_eq!(
+            identify_agent_in_job(&job, &std::collections::HashMap::new()),
+            None
+        );
     }
 
     #[test]
@@ -1094,7 +1167,10 @@ mod tests {
             )],
         };
 
-        assert_eq!(identify_agent_in_job(&job), None);
+        assert_eq!(
+            identify_agent_in_job(&job, &std::collections::HashMap::new()),
+            None
+        );
     }
 
     #[test]
@@ -1109,7 +1185,7 @@ mod tests {
         };
 
         assert_eq!(
-            identify_agent_in_job(&job),
+            identify_agent_in_job(&job, &std::collections::HashMap::new()),
             Some((Agent::Codex, "codex".to_string()))
         );
     }
@@ -1148,7 +1224,7 @@ mod tests {
         };
 
         assert_eq!(
-            identify_agent_in_job(&job),
+            identify_agent_in_job(&job, &std::collections::HashMap::new()),
             Some((Agent::Cursor, "cursor".to_string()))
         );
 
@@ -1198,7 +1274,7 @@ mod tests {
             "expected sleep in {job:?}"
         );
         assert_eq!(
-            identify_agent_in_job(&job),
+            identify_agent_in_job(&job, &std::collections::HashMap::new()),
             None,
             "sleep should not map to an agent"
         );
@@ -1235,7 +1311,7 @@ mod tests {
             "expected sleep in {job:?}"
         );
         assert_eq!(
-            identify_agent_in_job(&job),
+            identify_agent_in_job(&job, &std::collections::HashMap::new()),
             None,
             "sleep should not map to an agent"
         );
@@ -1279,7 +1355,140 @@ mod tests {
             "expected wrapper and agent child in {job:?}"
         );
         assert_eq!(
-            identify_agent_in_job(&job),
+            identify_agent_in_job(&job, &std::collections::HashMap::new()),
+            Some((Agent::Codex, "codex".to_string()))
+        );
+    }
+
+    #[test]
+    fn configured_wrapper_inspect_finds_agent_from_flag() {
+        let mut wrappers = std::collections::HashMap::new();
+        wrappers.insert("my-sandbox".to_string(), "inspect:claude".to_string());
+
+        let job = crate::platform::ForegroundJob {
+            process_group_id: 123,
+            processes: vec![foreground_process(
+                123,
+                "my-sandbox",
+                &["my-sandbox", "--opencode", "/workspace"],
+            )],
+        };
+
+        assert_eq!(
+            identify_agent_in_job(&job, &wrappers),
+            Some((Agent::OpenCode, "opencode".to_string()))
+        );
+    }
+
+    #[test]
+    fn configured_wrapper_inspect_falls_back_to_default() {
+        let mut wrappers = std::collections::HashMap::new();
+        wrappers.insert("my-sandbox".to_string(), "inspect:claude".to_string());
+
+        let job = crate::platform::ForegroundJob {
+            process_group_id: 123,
+            processes: vec![foreground_process(
+                123,
+                "my-sandbox",
+                &["my-sandbox", "/workspace"],
+            )],
+        };
+
+        assert_eq!(
+            identify_agent_in_job(&job, &wrappers),
+            Some((Agent::Claude, "claude".to_string()))
+        );
+    }
+
+    #[test]
+    fn configured_wrapper_inspect_no_default_returns_none() {
+        let mut wrappers = std::collections::HashMap::new();
+        wrappers.insert("my-sandbox".to_string(), "inspect".to_string());
+
+        let job = crate::platform::ForegroundJob {
+            process_group_id: 123,
+            processes: vec![foreground_process(
+                123,
+                "my-sandbox",
+                &["my-sandbox", "/workspace"],
+            )],
+        };
+
+        assert_eq!(identify_agent_in_job(&job, &wrappers), None);
+    }
+
+    #[test]
+    fn configured_wrapper_inspect_finds_agent_from_positional() {
+        let mut wrappers = std::collections::HashMap::new();
+        wrappers.insert("wrapper-tool".to_string(), "inspect:claude".to_string());
+
+        let job = crate::platform::ForegroundJob {
+            process_group_id: 123,
+            processes: vec![foreground_process(
+                123,
+                "wrapper-tool",
+                &["wrapper-tool", "codex", "--some-flag"],
+            )],
+        };
+
+        assert_eq!(
+            identify_agent_in_job(&job, &wrappers),
+            Some((Agent::Codex, "codex".to_string()))
+        );
+    }
+
+    #[test]
+    fn configured_wrapper_fixed_mapping() {
+        let mut wrappers = std::collections::HashMap::new();
+        wrappers.insert("sealed-box".to_string(), "claude".to_string());
+
+        let job = crate::platform::ForegroundJob {
+            process_group_id: 123,
+            processes: vec![foreground_process(
+                123,
+                "sealed-box",
+                &["sealed-box", "--some-flag"],
+            )],
+        };
+
+        assert_eq!(
+            identify_agent_in_job(&job, &wrappers),
+            Some((Agent::Claude, "claude".to_string()))
+        );
+    }
+
+    #[test]
+    fn configured_wrapper_invalid_fixed_agent_returns_none() {
+        let mut wrappers = std::collections::HashMap::new();
+        wrappers.insert("bad-wrapper".to_string(), "nonexistent-agent".to_string());
+
+        let job = crate::platform::ForegroundJob {
+            process_group_id: 123,
+            processes: vec![foreground_process(
+                123,
+                "bad-wrapper",
+                &["bad-wrapper", "claude"],
+            )],
+        };
+
+        assert_eq!(identify_agent_in_job(&job, &wrappers), None);
+    }
+
+    #[test]
+    fn empty_wrappers_does_not_break_existing_detection() {
+        let wrappers = std::collections::HashMap::new();
+
+        let job = crate::platform::ForegroundJob {
+            process_group_id: 123,
+            processes: vec![foreground_process(
+                123,
+                "node",
+                &["node", "/path/to/bin/codex"],
+            )],
+        };
+
+        assert_eq!(
+            identify_agent_in_job(&job, &wrappers),
             Some((Agent::Codex, "codex".to_string()))
         );
     }
