@@ -866,10 +866,13 @@ impl ProcessSnapshot {
 
     fn agent_indices(&self) -> &[usize] {
         self.agent_indices.get_or_init(|| {
+            let wrappers = crate::detect::detection_wrappers();
             self.entries
                 .iter()
                 .enumerate()
-                .filter_map(|(index, entry)| process_entry_identifies_agent(entry).then_some(index))
+                .filter_map(|(index, entry)| {
+                    process_entry_identifies_agent(entry, &wrappers).then_some(index)
+                })
                 .collect()
         })
     }
@@ -1444,8 +1447,9 @@ fn select_pane_foreground_job_from_snapshot_with_runtime_inspection(
     let shell = snapshot.entry(shell_pid)?;
     let descendants = descendant_entries(shell_pid, snapshot);
     let mut candidates = Vec::new();
+    let wrappers = crate::detect::detection_wrappers();
     for entry in std::iter::once(shell).chain(descendants) {
-        if process_entry_identifies_agent(entry) {
+        if process_entry_identifies_agent(entry, &wrappers) {
             candidates.push(entry);
         }
     }
@@ -1487,9 +1491,13 @@ fn select_pane_foreground_job(
     )
 }
 
-fn process_entry_identifies_agent(entry: &WindowsProcessEntry) -> bool {
+fn process_entry_identifies_agent(
+    entry: &WindowsProcessEntry,
+    wrappers: &std::collections::HashMap<String, String>,
+) -> bool {
     crate::detect::identify_agent(&entry.name).is_some()
-        || crate::detect::identify_agent_in_job(&foreground_job_from_entry(entry)).is_some()
+        || crate::detect::identify_agent_in_job(&foreground_job_from_entry(entry), wrappers)
+            .is_some()
 }
 
 fn foreground_job_from_entry(entry: &WindowsProcessEntry) -> ForegroundJob {

@@ -601,6 +601,7 @@ fn agent_hint_for_non_leader_foreground_job_members(
 
 fn identify_process_group_leader_in_job(
     job: &crate::platform::ForegroundJob,
+    wrappers: &std::collections::HashMap<String, String>,
 ) -> Option<(Agent, String)> {
     let leader = job
         .processes
@@ -610,7 +611,7 @@ fn identify_process_group_leader_in_job(
         process_group_id: job.process_group_id,
         processes: vec![leader.clone()],
     };
-    crate::detect::identify_agent_in_job(&leader_job)
+    crate::detect::identify_agent_in_job(&leader_job, wrappers)
 }
 
 fn process_probe_result(
@@ -647,12 +648,13 @@ fn probe_foreground_process_from_jobs(
     leader_job: Option<crate::platform::ForegroundJob>,
     foreground_job: impl FnOnce() -> Option<crate::platform::ForegroundJob>,
     read_hint: impl Fn(u32) -> Option<Agent> + Copy,
+    wrappers: &std::collections::HashMap<String, String>,
 ) -> ProcessProbeResult {
     if let Some(job) = leader_job.as_ref() {
         if let Some(hinted) = hinted_process_probe_result(job, pid, read_hint) {
             return hinted;
         }
-        if let Some((agent, process_name)) = crate::detect::identify_agent_in_job(job) {
+        if let Some((agent, process_name)) = crate::detect::identify_agent_in_job(job, wrappers) {
             return process_probe_result(job, pid, agent, process_name);
         }
     }
@@ -667,7 +669,7 @@ fn probe_foreground_process_from_jobs(
                 crate::detect::agent_label(agent).to_string(),
             );
         }
-        if let Some((agent, process_name)) = identify_process_group_leader_in_job(job) {
+        if let Some((agent, process_name)) = identify_process_group_leader_in_job(job, wrappers) {
             return process_probe_result(job, pid, agent, process_name);
         }
         if let Some(agent) = agent_hint_for_non_leader_foreground_job_members(job, read_hint) {
@@ -679,7 +681,7 @@ fn probe_foreground_process_from_jobs(
             );
         }
 
-        let identified = crate::detect::identify_agent_in_job(job);
+        let identified = crate::detect::identify_agent_in_job(job, wrappers);
         return ProcessProbeResult {
             process_group_id: Some(job.process_group_id),
             foreground_is_pane_shell: job.processes.iter().any(|process| process.pid == pid),
@@ -696,13 +698,18 @@ fn probe_foreground_process_from_jobs(
     }
 }
 
-fn probe_foreground_process(pid: u32, foreground_pgid: Option<u32>) -> ProcessProbeResult {
+fn probe_foreground_process(
+    pid: u32,
+    foreground_pgid: Option<u32>,
+    wrappers: &std::collections::HashMap<String, String>,
+) -> ProcessProbeResult {
     probe_foreground_process_from_jobs(
         pid,
         foreground_pgid,
         foreground_pgid.and_then(crate::detect::foreground_group_leader_job),
         || crate::detect::foreground_job(pid),
         crate::platform::process_agent_hint,
+        wrappers,
     )
 }
 
@@ -723,6 +730,7 @@ fn spawn_basic_detection_task(
     let detect_reset = detect_reset_notify.clone();
     let pending_release = Arc::new(Mutex::new(None));
     let pending_release_for_task = pending_release.clone();
+    let detection_wrappers = crate::detect::detection_wrappers();
 
     let handle = tokio::spawn(async move {
         let mut agent_presence = AgentDetectionPresence::from_agent(None);
@@ -815,7 +823,7 @@ fn spawn_basic_detection_task(
                 last_process_check = now;
                 let had_process_probe = has_process_probe;
                 has_process_probe = true;
-                let probe = probe_foreground_process(pid, foreground_pgid);
+                let probe = probe_foreground_process(pid, foreground_pgid, &detection_wrappers);
                 let process_group_id = probe.process_group_id;
                 let tracked_process_group_id =
                     process_group_for_change_tracking(foreground_pgid, process_group_id);
@@ -2473,6 +2481,7 @@ impl PaneRuntime {
             let pending_release = Arc::new(Mutex::new(None));
             let pending_release_for_task = pending_release.clone();
 
+            let detection_wrappers = crate::detect::detection_wrappers();
             let handle = tokio::spawn(async move {
                 let mut agent_presence =
                     AgentDetectionPresence::from_agent(initial_state.detected_agent);
@@ -2606,7 +2615,8 @@ impl PaneRuntime {
                         let had_process_probe = has_process_probe;
                         has_process_probe = true;
                         if pid > 0 {
-                            let probe = probe_foreground_process(pid, foreground_pgid);
+                            let probe =
+                                probe_foreground_process(pid, foreground_pgid, &detection_wrappers);
                             let process_name = probe.process_name;
                             let process_group_id = probe.process_group_id;
                             let tracked_process_group_id = process_group_for_change_tracking(
@@ -4555,6 +4565,7 @@ mod tests {
             Some(job),
             || None,
             |pid| (pid == 99).then_some(Agent::Claude),
+            &std::collections::HashMap::new(),
         );
 
         assert_eq!(result.agent, Some(Agent::Claude));
@@ -4574,6 +4585,7 @@ mod tests {
             None,
             || Some(job),
             |pid| (pid == 99).then_some(Agent::Claude),
+            &std::collections::HashMap::new(),
         );
 
         assert_eq!(result.agent, Some(Agent::Claude));
@@ -4596,6 +4608,7 @@ mod tests {
             None,
             || Some(job),
             |pid| (pid == 100).then_some(Agent::Claude),
+            &std::collections::HashMap::new(),
         );
 
         assert_eq!(result.agent, Some(Agent::Codex));
@@ -4618,6 +4631,7 @@ mod tests {
             None,
             || Some(job),
             |pid| (pid == 100).then_some(Agent::Claude),
+            &std::collections::HashMap::new(),
         );
 
         assert_eq!(result.agent, Some(Agent::Claude));

@@ -436,7 +436,8 @@ pub(super) fn runtime_hosts_agent(
 
 fn live_runtime_agent(runtime: &crate::terminal::TerminalRuntime) -> Option<crate::detect::Agent> {
     let job = crate::detect::foreground_job(runtime.child_pid()?)?;
-    crate::detect::identify_agent_in_job(&job)
+    let wrappers = crate::detect::detection_wrappers();
+    crate::detect::identify_agent_in_job(&job, &wrappers)
         .map(|(agent, _)| agent)
         .or_else(|| {
             job.processes
